@@ -42,6 +42,21 @@ pub(crate) enum ActionKind {
     CopyLink {
         uri: String,
     },
+    LocalQueue {
+        uri: String,
+    },
+    AddToLocalPlaylistMenu {
+        track_uri: String,
+    },
+    AddToLocalPlaylist {
+        m3u_path: std::path::PathBuf,
+        playlist_name: String,
+        track_uri: String,
+    },
+    CreateLocalPlaylist {
+        name: String,
+        track_uri: String,
+    },
 }
 
 pub(crate) struct ActionItem {

@@ -16,10 +16,14 @@ pub(crate) fn test_app() -> App {
     App {
         svc: Services {
             engine: Engine::detached(),
+            local_player: myx::local::LocalPlayer::detached(),
             cell: ratatui_image::FontSize::new(10, 22),
             picker: Picker::halfblocks(),
             webapi: Arc::new(Mutex::new(WebApi::offline())),
         },
+        backend: BackendMode::Spotify,
+        spotify_online: true,
+        spotify_connecting: false,
         media_controls: None,
         #[cfg(all(feature = "mxc", unix))]
         mxc: None,
@@ -40,6 +44,7 @@ pub(crate) fn test_app() -> App {
         status: String::new(),
         browse: BrowseState {
             library: Library::default(),
+            local: myx::local::LocalIndex::default(),
             section: Section::Home,
             selected: 0,
             sort: SortMode::Added,
@@ -61,6 +66,8 @@ pub(crate) fn test_app() -> App {
             input: Default::default(),
             searching: false,
             in_flight: false,
+            seq: 0,
+            local_results: Vec::new(),
             search_results: Vec::new(),
         },
         find: FindState::default(),
@@ -441,6 +448,9 @@ pub(crate) fn chans() -> UiChannels {
         astatus: flume::unbounded().0,
         radio: flume::unbounded().0,
         libdone: flume::unbounded().0,
+        local_scan: flume::unbounded().0,
+        spotify_conn: flume::unbounded().0,
+        ev_spotify: flume::unbounded().0,
     }
 }
 

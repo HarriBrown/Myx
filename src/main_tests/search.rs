@@ -11,6 +11,8 @@ fn state() -> SearchState {
         input: Default::default(),
         searching: false,
         in_flight: false,
+        seq: 0,
+        local_results: Vec::new(),
         search_results: Vec::new(),
     }
 }

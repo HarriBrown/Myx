@@ -82,7 +82,7 @@ pub(crate) fn save_state(app: &App) {
         position_ms: app.playback.position_ms(),
     });
 
-    let (repeat, repeat_track) = app.svc.engine.repeat_mode().flags();
+    let (repeat, repeat_track) = app.active_repeat_mode().flags();
     let s = SavedState {
         volume: app.transport.volume,
         shuffle: app.transport.shuffle,

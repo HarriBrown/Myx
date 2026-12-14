@@ -48,17 +48,21 @@ pub(crate) enum Section {
     Liked,
     Albums,
     Artists,
+    Local,
 }
 
 impl Section {
-    pub(crate) const ALL: [Section; 6] = [
+    pub(crate) const ALL: [Section; 7] = [
         Section::Home,
         Section::Liked,
         Section::Playlists,
         Section::Albums,
         Section::Artists,
         Section::Recent,
+        Section::Local,
     ];
+    pub(crate) const OFFLINE: [Section; 2] = [Section::Local, Section::Playlists];
+
     pub(crate) fn label(self) -> &'static str {
         match self {
             Section::Home => "Home",
@@ -67,15 +71,27 @@ impl Section {
             Section::Liked => "Liked",
             Section::Albums => "Albums",
             Section::Artists => "Artists",
+            Section::Local => "Local",
         }
     }
-    pub(crate) fn index(self) -> usize {
-        Section::ALL.iter().position(|&s| s == self).unwrap_or(0)
+    pub(crate) fn index_in(self, sections: &[Section]) -> usize {
+        sections.iter().position(|&s| s == self).unwrap_or(0)
     }
+    pub(crate) fn shift_in(self, sections: &[Section], delta: isize) -> Section {
+        if sections.is_empty() {
+            return self;
+        }
+        let n = sections.len() as isize;
+        let i = (self.index_in(sections) as isize + delta).rem_euclid(n) as usize;
+        sections[i]
+    }
+    #[allow(dead_code)]
+    pub(crate) fn index(self) -> usize {
+        self.index_in(&Section::ALL)
+    }
+    #[allow(dead_code)]
     pub(crate) fn shift(self, delta: isize) -> Section {
-        let n = Section::ALL.len() as isize;
-        let i = (self.index() as isize + delta).rem_euclid(n) as usize;
-        Section::ALL[i]
+        self.shift_in(&Section::ALL, delta)
     }
 }
 
@@ -218,17 +234,27 @@ impl SortMode {
     }
 }
 
-/// Sort a list in place, keeping leading header/play rows pinned at the top.
+/// Sort a list in place, keeping leading play rows and all header rows pinned
+/// in position while sorting each group between headers independently.
 pub(crate) fn sort_list(items: &mut [LibItem], mode: SortMode) {
-    let pin = items
-        .iter()
-        .take_while(|i| i.is_header() || i.is_play())
-        .count();
-    let tail = &mut items[pin..];
-    match mode {
-        SortMode::Added => tail.sort_by_key(|i| i.order),
-        SortMode::Title => tail.sort_by_key(|i| i.name.to_lowercase()),
-        SortMode::Artist => tail.sort_by_key(|i| i.subtitle.to_lowercase()),
+    let sort_slice = |slice: &mut [LibItem]| match mode {
+        SortMode::Added => slice.sort_by_key(|i| i.order),
+        SortMode::Title => slice.sort_by_key(|i| i.name.to_lowercase()),
+        SortMode::Artist => slice.sort_by_key(|i| i.subtitle.to_lowercase()),
+    };
+
+    let mut i = 0;
+    while i < items.len() {
+        while i < items.len() && (items[i].is_header() || items[i].is_play()) {
+            i += 1;
+        }
+        let start = i;
+        while i < items.len() && !items[i].is_header() && !items[i].is_play() {
+            i += 1;
+        }
+        if start < i {
+            sort_slice(&mut items[start..i]);
+        }
     }
 }
 
@@ -252,9 +278,12 @@ pub(crate) struct Library {
     pub(crate) home: Vec<LibItem>,
     pub(crate) recent: Vec<LibItem>,
     pub(crate) playlists: Vec<LibItem>,
+    pub(crate) spotify_playlists: Vec<LibItem>,
+    pub(crate) local_playlists: Vec<LibItem>,
     pub(crate) liked: Vec<LibItem>,
     pub(crate) albums: Vec<LibItem>,
     pub(crate) artists: Vec<LibItem>,
+    pub(crate) local: Vec<LibItem>,
     // Sections that have received a delivery since boot / the last refresh.
     // An undelivered section is *loading*, not empty — the UI renders the
     // difference (issue #25). Lives here because `set` is the one delivery
@@ -271,6 +300,7 @@ impl Library {
             Section::Liked => &self.liked,
             Section::Albums => &self.albums,
             Section::Artists => &self.artists,
+            Section::Local => &self.local,
         }
     }
     pub(crate) fn items_mut(&mut self, s: Section) -> &mut Vec<LibItem> {
@@ -281,6 +311,7 @@ impl Library {
             Section::Liked => &mut self.liked,
             Section::Albums => &mut self.albums,
             Section::Artists => &mut self.artists,
+            Section::Local => &mut self.local,
         }
     }
     pub(crate) fn set(&mut self, s: Section, items: Vec<LibItem>) {
@@ -288,11 +319,92 @@ impl Library {
         match s {
             Section::Home => self.home = items,
             Section::Recent => self.recent = items,
-            Section::Playlists => self.playlists = items,
+            Section::Playlists => {
+                self.spotify_playlists = items;
+                self.rebuild_playlists(true);
+            }
             Section::Liked => self.liked = items,
             Section::Albums => self.albums = items,
             Section::Artists => self.artists = items,
+            Section::Local => self.local = items,
         }
+    }
+
+    pub(crate) fn apply_local(
+        &mut self,
+        index: &myx::local::LocalIndex,
+        spotify_online: bool,
+        sort: SortMode,
+    ) {
+        let mut local_items = Vec::new();
+        if !index.all_tracks.is_empty() {
+            local_items.push(LibItem::play(
+                "▶︎ Play all local".to_string(),
+                myx::local::LOCAL_PLAY_ALL_URI.to_string(),
+            ));
+        }
+        for folder in &index.folders {
+            let n = folder.tracks.len();
+            let sub = if n == 1 {
+                "1 track".to_string()
+            } else {
+                format!("{n} tracks")
+            };
+            local_items.push(LibItem::ctx(folder.name.clone(), sub, folder.uri.clone()));
+        }
+        if !index.root_tracks.is_empty() {
+            if !index.folders.is_empty() {
+                local_items.push(LibItem::header("Tracks"));
+            }
+            for t in &index.root_tracks {
+                local_items.push(LibItem::track(
+                    t.title.clone(),
+                    t.subtitle(),
+                    t.uri.clone(),
+                ));
+            }
+        }
+        for (i, it) in local_items.iter_mut().enumerate() {
+            it.order = i as u32;
+        }
+        sort_list(&mut local_items, sort);
+        self.local = local_items;
+        self.loaded.insert(Section::Local);
+
+        self.local_playlists = index
+            .playlists
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let n = p.tracks.len();
+                let sub = if n == 1 {
+                    "1 track".to_string()
+                } else {
+                    format!("{n} tracks")
+                };
+                let mut item = LibItem::ctx(p.name.clone(), sub, p.uri.clone());
+                item.order = i as u32;
+                item
+            })
+            .collect();
+        self.rebuild_playlists(spotify_online);
+        sort_list(&mut self.playlists, sort);
+        if !self.local_playlists.is_empty() || !spotify_online {
+            self.loaded.insert(Section::Playlists);
+        }
+    }
+
+    pub(crate) fn rebuild_playlists(&mut self, spotify_online: bool) {
+        let mut merged = Vec::new();
+        if !self.local_playlists.is_empty() {
+            merged.push(LibItem::header("Local"));
+            merged.extend(self.local_playlists.iter().cloned());
+        }
+        if spotify_online && !self.spotify_playlists.is_empty() {
+            merged.push(LibItem::header("Spotify"));
+            merged.extend(self.spotify_playlists.iter().cloned());
+        }
+        self.playlists = merged;
     }
 
     /// Has this section received a delivery since boot / the last refresh?
@@ -300,10 +412,14 @@ impl Library {
         self.loaded.contains(&s)
     }
 
-    /// A refresh is starting: sections are loading again. Existing items keep
-    /// rendering; only *empty* sections fall back to the loading label.
+    /// A refresh is starting: Spotify sections are loading again. Existing items
+    /// keep rendering; `Local` stays loaded.
     pub(crate) fn reset_loading(&mut self) {
+        let had_local = self.loaded.contains(&Section::Local);
         self.loaded.clear();
+        if had_local {
+            self.loaded.insert(Section::Local);
+        }
     }
 
     /// The fetch gave up (retries exhausted). Mark everything delivered so
@@ -337,5 +453,49 @@ mod loaded_tracking_tests {
         for s in Section::ALL {
             assert!(lib.is_loaded(s));
         }
+    }
+
+    #[test]
+    fn sort_list_keeps_local_and_spotify_playlist_groups_separate() {
+        let mut items = vec![
+            LibItem::header("Local"),
+            LibItem::ctx("Zebra".into(), "".into(), "myx:local:m3u:z".into()),
+            LibItem::ctx("Alpha".into(), "".into(), "myx:local:m3u:a".into()),
+            LibItem::header("Spotify"),
+            LibItem::ctx("Night".into(), "".into(), "spotify:playlist:n".into()),
+            LibItem::ctx("Chill".into(), "".into(), "spotify:playlist:c".into()),
+        ];
+        sort_list(&mut items, SortMode::Title);
+        let names: Vec<&str> = items.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["Local", "Alpha", "Zebra", "Spotify", "Chill", "Night"]
+        );
+    }
+
+    #[test]
+    fn rebuild_playlists_hides_spotify_header_when_offline() {
+        let mut lib = Library {
+            local_playlists: vec![LibItem::ctx(
+                "Workout".into(),
+                "3 tracks".into(),
+                "myx:local:m3u:w".into(),
+            )],
+            spotify_playlists: vec![LibItem::ctx(
+                "Daily".into(),
+                "you · 50".into(),
+                "spotify:playlist:d".into(),
+            )],
+            ..Default::default()
+        };
+        lib.rebuild_playlists(false);
+        assert_eq!(lib.playlists.len(), 2);
+        assert_eq!(lib.playlists[0].name, "Local");
+        assert_eq!(lib.playlists[1].name, "Workout");
+
+        lib.rebuild_playlists(true);
+        assert_eq!(lib.playlists.len(), 4);
+        assert_eq!(lib.playlists[2].name, "Spotify");
+        assert_eq!(lib.playlists[3].name, "Daily");
     }
 }

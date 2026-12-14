@@ -162,9 +162,8 @@ pub struct WebApi {
 }
 
 impl WebApi {
-    /// A Web API that never logged in: every call fails. For tests that need a
-    /// whole `App` without a network.
-    #[cfg(feature = "test-support")]
+    /// A Web API that never logged in: every call fails. Used in tests and
+    /// offline local-only mode.
     pub fn offline() -> Self {
         Self {
             client_id: String::new(),
@@ -172,6 +171,34 @@ impl WebApi {
             refresh_token: None,
             expires_at: u64::MAX,
         }
+    }
+
+    pub fn is_online(&self) -> bool {
+        !self.access_token.is_empty()
+    }
+
+    /// Replace this instance in place (e.g. when transitioning from offline to online).
+    pub fn replace(&mut self, fresh: Self) {
+        *self = fresh;
+    }
+
+    /// Load from cache (refreshing with `timeout` if expiring) without any
+    /// interactive prompts. Returns `Ok(None)` if no cached credentials exist.
+    pub fn try_cached(timeout: std::time::Duration) -> Result<Option<Self>> {
+        let Some(client_id) = configured_client_id() else {
+            return Ok(None);
+        };
+        let Some(mut w) = Self::from_cache(&client_id) else {
+            return Ok(None);
+        };
+        if w.is_expiring() {
+            w.refresh_with_timeout(timeout)
+                .context("refresh cached web token")?;
+        }
+        if w.access_token.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(w))
     }
 
     /// Whether [`WebApi::init`] can start from cache instead of prompting, so
@@ -234,15 +261,22 @@ impl WebApi {
     }
 
     fn refresh(&mut self) -> Result<()> {
+        self.refresh_with_timeout(std::time::Duration::from_secs(10))
+    }
+
+    fn refresh_with_timeout(&mut self, timeout: std::time::Duration) -> Result<()> {
         let refresh_token = self
             .refresh_token
             .clone()
             .ok_or_else(|| anyhow!("no refresh token cached"))?;
-        let resp = post_token_form(&[
-            ("grant_type", "refresh_token"),
-            ("refresh_token", &refresh_token),
-            ("client_id", &self.client_id),
-        ])?;
+        let resp = post_token_form_with_timeout(
+            &[
+                ("grant_type", "refresh_token"),
+                ("refresh_token", &refresh_token),
+                ("client_id", &self.client_id),
+            ],
+            timeout,
+        )?;
         self.access_token = resp
             .get("access_token")
             .and_then(|v| v.as_str())
@@ -425,13 +459,20 @@ fn respond(stream: &mut TcpStream, body: &str) {
 
 /// POST an x-www-form-urlencoded body to the token endpoint, return parsed JSON.
 fn post_token_form(params: &[(&str, &str)]) -> Result<serde_json::Value> {
+    post_token_form_with_timeout(params, std::time::Duration::from_secs(10))
+}
+
+fn post_token_form_with_timeout(
+    params: &[(&str, &str)],
+    timeout: std::time::Duration,
+) -> Result<serde_json::Value> {
     let body = params
         .iter()
         .map(|(k, v)| format!("{k}={}", urlencode(v)))
         .collect::<Vec<_>>()
         .join("&");
     let json = reqwest::blocking::Client::builder()
-        .timeout(std::time::Duration::from_secs(10))
+        .timeout(timeout)
         .build()
         .unwrap_or_default()
         .post(TOKEN_URL)

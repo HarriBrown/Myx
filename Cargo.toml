@@ -45,6 +45,8 @@ open = { version = "5", optional = true }
 fs2 = { version = "0.4", optional = true }
 souvlaki = { version = "0.8.3", default-features = false, features = ["pollster", "zbus", "zvariant"] }
 toml = { version = "1", default-features = false, features = ["parse", "serde"], optional = true }
+symphonia = { version = "0.5", optional = true, features = ["mp3", "flac", "ogg", "vorbis", "aac", "isomp4", "alac", "pcm", "wav"] }
+lofty = { version = "0.25", optional = true }
 log = { version = "0.4.33", features = ["std"] }
 
 # Waiting on stdin for the terminal's cell-size reply (term::query_cell_size).
@@ -94,6 +96,8 @@ streaming = [
     "dep:open",
     "dep:fs2",
     "dep:toml",
+    "dep:symphonia",
+    "dep:lofty",
 ]
 
 # The one, fully-wired binary. `required-features` states what was already

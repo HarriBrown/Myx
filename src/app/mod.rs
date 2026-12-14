@@ -34,6 +34,9 @@ use crate::*;
 
 pub(crate) struct App {
     pub(crate) svc: Services,
+    pub(crate) backend: BackendMode,
+    pub(crate) spotify_online: bool,
+    pub(crate) spotify_connecting: bool,
     pub(crate) theme: ThemeState,
     pub(crate) playback: PlaybackState,
     // Best-effort OS integration. Headless/SSH sessions may not expose the
@@ -162,6 +165,85 @@ impl App {
             self.browse.selected = self.first_selectable();
         }
     }
+    /// The sidebar sections currently reachable via `[` / `]` / `Tab`.
+    pub(crate) fn visible_sections(&self) -> &'static [Section] {
+        if self.spotify_online {
+            &Section::ALL
+        } else {
+            &Section::OFFLINE
+        }
+    }
+
+    /// Build drill-in rows for a local folder or `.m3u` playlist URI.
+    pub(crate) fn local_detail_items(&self, uri: &str, name: &str) -> Vec<LibItem> {
+        let mut items = vec![LibItem::play(format!("▶︎ Play {name}"), uri.to_string())];
+        if let Some(tracks) = self.browse.local.tracks_for_context(uri) {
+            for (i, t) in tracks.iter().enumerate() {
+                let mut item = LibItem::track(t.title.clone(), t.subtitle(), t.uri.clone());
+                item.order = (i + 1) as u32;
+                items.push(item);
+            }
+        }
+        items
+    }
+
+    pub(crate) fn sync_local_queue(&mut self) {
+        let q = self.svc.local_player.up_next();
+        self.transport.queue = q.iter().map(|(d, _)| d.clone()).collect();
+        self.transport.queue_uris = q.into_iter().map(|(_, u)| u).collect();
+    }
+
+    pub(crate) fn active_repeat_mode(&self) -> Repeat {
+        match self.backend {
+            BackendMode::Spotify => self.svc.engine.repeat_mode(),
+            BackendMode::Local => self.svc.local_player.repeat_mode(),
+        }
+    }
+
+    pub(crate) fn switch_to_spotify(&mut self) {
+        let rep = self.active_repeat_mode();
+        self.svc.local_player.stop();
+        if self.backend != BackendMode::Spotify && rep != self.svc.engine.repeat_mode() {
+            let _ = self.svc.engine.set_repeat(rep);
+        }
+        self.backend = BackendMode::Spotify;
+        self.transport.playback_started = true;
+    }
+
+    pub(crate) fn play_local_tracks(
+        &mut self,
+        tracks: Vec<myx::local::LocalTrack>,
+        start_uri: Option<String>,
+        pos_ms: u32,
+        shuffle: bool,
+        source: PlaySource,
+        source_name: String,
+    ) {
+        if tracks.is_empty() {
+            self.status = "no local tracks to play".to_string();
+            return;
+        }
+        let rep = self.active_repeat_mode();
+        self.svc.engine.stop();
+        if self.backend != BackendMode::Local && rep != self.svc.local_player.repeat_mode() {
+            let _ = self.svc.local_player.set_repeat(rep);
+        }
+        self.backend = BackendMode::Local;
+        self.transport.source = source;
+        self.transport.source_name = source_name.clone();
+        self.transport.playback_started = true;
+        self.status = format!("starting {source_name}…");
+        if let Err(e) = self
+            .svc
+            .local_player
+            .play_tracks(tracks, start_uri, pos_ms, shuffle)
+        {
+            self.status = format!("couldn't play: {e:#}");
+        } else {
+            self.sync_local_queue();
+        }
+    }
+
     /// The single entry point for "play this context URI".
     ///
     /// Every caller must route through here so `source` / `source_name` stay in
@@ -170,6 +252,31 @@ impl App {
     /// `name` is a parameter rather than being derived from `details.last()`
     /// because the drill-in stack is empty when playing straight from a list.
     pub(crate) fn play_context_row(&mut self, uri: String, name: String, shuffle: bool) {
+        if myx::local::is_local_uri(&uri) {
+            let Some(tracks) = self
+                .browse
+                .local
+                .tracks_for_context(&uri)
+                .map(<[myx::local::LocalTrack]>::to_vec)
+            else {
+                self.status = "local playlist is empty".to_string();
+                return;
+            };
+            let source = if uri == myx::local::LOCAL_PLAY_ALL_URI {
+                PlaySource::LocalAll
+            } else if uri.starts_with(myx::local::LOCAL_M3U_PREFIX) {
+                PlaySource::LocalM3u(uri)
+            } else {
+                PlaySource::LocalFolder(uri)
+            };
+            self.play_local_tracks(tracks, None, 0, shuffle, source, name);
+            return;
+        }
+        if !self.spotify_online {
+            self.status = "offline — press r to connect to Spotify".to_string();
+            return;
+        }
+        self.switch_to_spotify();
         self.status = format!("starting {name}…");
         self.transport.source = PlaySource::Context(uri.clone());
         self.transport.source_name = name;
@@ -188,8 +295,25 @@ impl App {
             return Activated::None;
         }
         if item.is_play() {
+            if item.uri == myx::local::LOCAL_PLAY_ALL_URI {
+                let tracks = self.browse.local.all_tracks.clone();
+                let shuffle = self.transport.shuffle;
+                self.play_local_tracks(
+                    tracks,
+                    None,
+                    0,
+                    shuffle,
+                    PlaySource::LocalAll,
+                    "Local".to_string(),
+                );
+                return Activated::None;
+            }
             // Special synthetic rows: play the Liked list (optionally shuffled).
             if item.uri == "myx:action:liked-play" {
+                if !self.spotify_online {
+                    self.status = "offline — press r to connect to Spotify".to_string();
+                    return Activated::None;
+                }
                 let uris: Vec<String> = self
                     .browse
                     .library
@@ -199,6 +323,7 @@ impl App {
                     .map(|i| i.uri.clone())
                     .collect();
                 if !uris.is_empty() {
+                    self.switch_to_spotify();
                     self.transport.source = PlaySource::Liked;
                     self.transport.source_name = "Liked Songs".to_string();
                     self.status = "starting Liked Songs…".to_string();
@@ -226,6 +351,74 @@ impl App {
             return Activated::None;
         }
         if item.is_track() {
+            if myx::local::is_local_uri(&item.uri) {
+                let shuffle = self.transport.shuffle;
+                if self.search.searching && self.browse.details.is_empty() {
+                    let tracks: Vec<myx::local::LocalTrack> = self
+                        .search
+                        .local_results
+                        .iter()
+                        .filter(|i| i.is_track())
+                        .filter_map(|i| self.browse.local.by_uri.get(&i.uri).cloned())
+                        .collect();
+                    let uris: Vec<String> = tracks.iter().map(|t| t.uri.clone()).collect();
+                    self.play_local_tracks(
+                        tracks,
+                        Some(item.uri),
+                        0,
+                        shuffle,
+                        PlaySource::LocalList {
+                            name: "Local Search".to_string(),
+                            uris,
+                        },
+                        "Local Search".to_string(),
+                    );
+                    return Activated::None;
+                }
+                if let Some(d) = self.browse.details.last() {
+                    let ctx = d.context_uri.clone();
+                    let title = d.title.clone();
+                    if let Some(tracks) = self
+                        .browse
+                        .local
+                        .tracks_for_context(&ctx)
+                        .map(<[myx::local::LocalTrack]>::to_vec)
+                    {
+                        let source = if ctx.starts_with(myx::local::LOCAL_M3U_PREFIX) {
+                            PlaySource::LocalM3u(ctx)
+                        } else {
+                            PlaySource::LocalFolder(ctx)
+                        };
+                        self.play_local_tracks(tracks, Some(item.uri), 0, shuffle, source, title);
+                        return Activated::None;
+                    }
+                }
+                let tracks = if !self.browse.local.root_tracks.is_empty() {
+                    self.browse.local.root_tracks.clone()
+                } else {
+                    self.browse.local.all_tracks.clone()
+                };
+                let uris: Vec<String> = tracks.iter().map(|t| t.uri.clone()).collect();
+                self.play_local_tracks(
+                    tracks,
+                    Some(item.uri),
+                    0,
+                    shuffle,
+                    PlaySource::LocalList {
+                        name: "Local".to_string(),
+                        uris,
+                    },
+                    "Local".to_string(),
+                );
+                return Activated::None;
+            }
+
+            if !self.spotify_online {
+                self.status = "offline — press r to connect to Spotify".to_string();
+                return Activated::None;
+            }
+            self.switch_to_spotify();
+
             // Only on the results list itself — `searching` stays set while
             // drilled into an artist/album opened from search.
             if self.search.searching && self.browse.details.is_empty() {
@@ -293,7 +486,11 @@ impl App {
             }
             return Activated::None;
         }
-        // Otherwise it's a context (artist / album / playlist) — open it.
+        // Otherwise it's a context (artist / album / playlist / local folder / local m3u) — open it.
+        if !myx::local::is_local_uri(&item.uri) && !self.spotify_online {
+            self.status = "offline — press r to connect to Spotify".to_string();
+            return Activated::None;
+        }
         self.status = format!("opening {}…", item.name);
         Activated::Open(item.uri, item.name)
     }

@@ -118,20 +118,31 @@ fn main() -> Result<()> {
     }
 
     // OAuth may need to print a browser URL, including when a cached refresh
-    // token has been revoked. Complete both auth flows before entering the
-    // alternate screen so that recovery prompts can never be hidden by the TUI.
-    if engine::needs_authorization() || !WebApi::is_cached() {
+    // token has been revoked. Only run pre-TUI interactive auth when tokens
+    // aren't cached yet; once cached, enter the TUI and connect with a bounded
+    // timeout so offline launches fall back smoothly to local-only mode.
+    let (creds, webapi, terminal) = if engine::needs_authorization() || !WebApi::is_cached() {
         println!("myx: first run — authorizing with Spotify…");
-    }
-    let ((creds, webapi), terminal) = auth_then_terminal(
-        || {
-            let creds = timed("startup: streaming credentials", engine::credentials)?;
-            let webapi =
-                timed("startup: web api token", WebApi::init).context("authorize web api")?;
-            Ok((creds, webapi))
-        },
-        || timed("startup: terminal", init_terminal),
-    )?;
+        match auth_then_terminal(
+            || {
+                let creds = timed("startup: streaming credentials", engine::credentials)?;
+                let webapi =
+                    timed("startup: web api token", WebApi::init).context("authorize web api")?;
+                Ok((creds, webapi))
+            },
+            || timed("startup: terminal", init_terminal),
+        ) {
+            Ok(((c, w), t)) => (Some(c), Some(w), t),
+            Err(e) => {
+                liblog(format!("startup: Spotify auth skipped/failed ({e:#}); starting offline"));
+                let t = timed("startup: terminal", init_terminal)?;
+                (None, Some(WebApi::offline()), t)
+            }
+        }
+    } else {
+        let t = timed("startup: terminal", init_terminal)?;
+        (None, None, t)
+    };
 
     // Query the terminal for its graphics protocol before anything else is
     // running: picking sixel swaps `TERM` around the query, and `setenv` is only
@@ -160,8 +171,8 @@ fn run_player(
     mut terminal: Term,
     saved: SavedState,
     init_vol: u8,
-    creds: librespot_core::authentication::Credentials,
-    webapi: WebApi,
+    creds: Option<librespot_core::authentication::Credentials>,
+    webapi: Option<WebApi>,
     picker: Picker,
     media_platform_ready: bool,
 ) -> Result<()> {
@@ -204,8 +215,8 @@ fn run_player_macos(
     terminal: Term,
     saved: SavedState,
     init_vol: u8,
-    creds: librespot_core::authentication::Credentials,
-    webapi: WebApi,
+    creds: Option<librespot_core::authentication::Credentials>,
+    webapi: Option<WebApi>,
     picker: Picker,
 ) -> Result<()> {
     use winit::application::ApplicationHandler;
@@ -340,14 +351,70 @@ fn should_restore_saved_playback(
     configured && startup_uri.is_none() && saved.last_played.is_some()
 }
 
+async fn connect_spotify_startup(
+    pre_creds: Option<librespot_core::authentication::Credentials>,
+    pre_webapi: Option<WebApi>,
+    ev_tx: flume::Sender<EngineEvent>,
+    init_vol: u8,
+    repeat: Repeat,
+    timeout: Duration,
+) -> (Engine, WebApi, bool) {
+    if let Some(ref w) = pre_webapi {
+        if !w.is_online() {
+            return (Engine::offline(repeat), WebApi::offline(), false);
+        }
+    }
+
+    let auth_res = tokio::time::timeout(
+        timeout,
+        tokio::task::spawn_blocking(move || -> Result<(librespot_core::authentication::Credentials, WebApi)> {
+            let creds = match pre_creds {
+                Some(c) => c,
+                None => engine::credentials()?,
+            };
+            let webapi = match pre_webapi {
+                Some(w) => w,
+                None => WebApi::try_cached(timeout)?
+                    .ok_or_else(|| anyhow::anyhow!("no cached Web API token"))?,
+            };
+            Ok((creds, webapi))
+        }),
+    )
+    .await;
+
+    let (creds, webapi) = match auth_res {
+        Ok(Ok(Ok(pair))) => pair,
+        Ok(Ok(Err(e))) => {
+            liblog(format!("startup: Spotify auth unavailable ({e:#}); offline mode"));
+            return (Engine::offline(repeat), WebApi::offline(), false);
+        }
+        Ok(Err(e)) => {
+            liblog(format!("startup: auth task failed ({e}); offline mode"));
+            return (Engine::offline(repeat), WebApi::offline(), false);
+        }
+        Err(_) => {
+            liblog("startup: Spotify auth timed out; offline mode");
+            return (Engine::offline(repeat), WebApi::offline(), false);
+        }
+    };
+
+    match engine::run_with_timeout(creds, ev_tx, init_vol, repeat, timeout).await {
+        Ok(engine) => (engine, webapi, true),
+        Err(e) => {
+            liblog(format!("startup: Spotify connect failed ({e:#}); offline mode"));
+            (Engine::offline(repeat), WebApi::offline(), false)
+        }
+    }
+}
+
 /// Everything from the loading screen to the event loop. Split out of `main` so
 /// a failure on the way up still leaves the terminal restored.
 async fn boot(
     terminal: &mut Term,
     saved: SavedState,
     init_vol: u8,
-    creds: librespot_core::authentication::Credentials,
-    webapi: WebApi,
+    creds: Option<librespot_core::authentication::Credentials>,
+    webapi: Option<WebApi>,
     picker: Picker,
     media_platform_ready: bool,
 ) -> Result<MxcHandle> {
@@ -355,30 +422,56 @@ async fn boot(
     // terminal restored.
     let mut signals = QuitSignals::install();
     let (ev_tx, ev_rx) = flume::unbounded::<EngineEvent>();
+    let (local_ev_tx, local_ev_rx) = flume::unbounded::<EngineEvent>();
+    let cfg = myx::config::get();
+    let local_scan_task = tokio::task::spawn_blocking(move || {
+        myx::local::scan_local_library(
+            cfg.local_dir_path().as_deref(),
+            cfg.local_playlists_dir_path().as_deref(),
+        )
+    });
+
     let connecting = Step::start("startup: connect to Spotify");
-    let engine = with_loader(
+    let (engine, webapi, spotify_online) = with_loader(
         terminal,
         &mut signals,
         "connecting to Spotify",
-        engine::run(creds, ev_tx, init_vol, saved.repeat_mode()),
+        connect_spotify_startup(
+            creds,
+            webapi,
+            ev_tx.clone(),
+            init_vol,
+            saved.repeat_mode(),
+            cfg.connect_timeout(),
+        ),
     )
-    .await?
-    .context("start engine")?;
+    .await?;
     drop(connecting);
+
     let equalizer = saved.equalizer.normalized();
     engine.set_equalizer(equalizer);
+    let local_player = myx::local::LocalPlayer::spawn(
+        local_ev_tx,
+        Arc::clone(&engine.bands),
+        engine.equalizer_control(),
+        init_vol,
+        saved.repeat_mode(),
+    );
 
+    let local_index = local_scan_task.await.unwrap_or_default();
     let webapi = Arc::new(Mutex::new(webapi));
 
     // The one positional argument is a Spotify URI. It always wins over a
     // persisted session; `theme` never reaches here (see `main`).
     let startup_uri = std::env::args().nth(1).filter(|a| a != "theme");
     if let Some(uri) = startup_uri.as_ref() {
-        let _ = engine.play_context(uri.clone(), false);
+        if spotify_online {
+            let _ = engine.play_context(uri.clone(), false);
+        }
     }
 
     let restore_on_startup = should_restore_saved_playback(
-        myx::config::get().restore_on_startup,
+        cfg.restore_on_startup,
         startup_uri.as_deref(),
         &saved,
     );
@@ -397,6 +490,9 @@ async fn boot(
             cover: None,
         });
     let restore_uri = now.as_ref().map(|track| track.uri.clone());
+    let restored_is_local = restore_uri
+        .as_deref()
+        .is_some_and(myx::local::is_local_uri);
     let (queue, queue_uris, source, source_name) = if restore_on_startup {
         (
             saved.queue,
@@ -429,13 +525,34 @@ async fn boot(
         liblog("media controls unavailable; continuing without native integration");
     }
 
-    let app = App {
+    let mut library = Library::default();
+    library.apply_local(&local_index, spotify_online, SortMode::Added);
+    let initial_section = if spotify_online {
+        Section::Home
+    } else {
+        Section::Local
+    };
+    let initial_status = if spotify_online {
+        "loading library…".to_string()
+    } else {
+        "offline — local mode (press r to connect)".to_string()
+    };
+
+    let mut app = App {
         svc: Services {
             engine,
+            local_player,
             cell: picker.font_size(),
             picker,
             webapi,
         },
+        backend: if restored_is_local || !spotify_online {
+            BackendMode::Local
+        } else {
+            BackendMode::Spotify
+        },
+        spotify_online,
+        spotify_connecting: false,
         media_controls,
         #[cfg(all(feature = "mxc", unix))]
         mxc: timed("startup: colour socket", bind_publisher),
@@ -446,10 +563,11 @@ async fn boot(
             seek_last_input: Instant::now(),
         },
         theme: ThemeState::at_startup(),
-        status: "loading library…".to_string(),
+        status: initial_status,
         browse: BrowseState {
-            library: Library::default(),
-            section: Section::Home,
+            library,
+            local: local_index,
+            section: initial_section,
             selected: 0,
             sort: SortMode::Added,
             details: Vec::new(),
@@ -463,7 +581,7 @@ async fn boot(
             },
             queue,
             queue_uris,
-            playback_started: startup_uri.is_some(),
+            playback_started: startup_uri.is_some() && spotify_online,
             resume_after_reconnect: false,
             source,
             source_name,
@@ -474,6 +592,8 @@ async fn boot(
             input: Default::default(),
             searching: false,
             in_flight: false,
+            seq: 0,
+            local_results: Vec::new(),
             search_results: Vec::new(),
         },
         find: FindState::default(),
@@ -495,8 +615,9 @@ async fn boot(
         },
         art_repaint: ArtRepaint::Idle,
     };
+    app.browse.selected = app.first_selectable();
 
-    run_ui(terminal, app, ev_rx, signals).await
+    run_ui(terminal, app, ev_tx, ev_rx, local_ev_rx, signals).await
 }
 
 struct Radio {
@@ -510,19 +631,77 @@ struct UiChannels {
     meta: flume::Sender<TrackMeta>,
     lib: flume::Sender<(Section, Vec<LibItem>)>,
     queue: flume::Sender<Vec<(String, String)>>,
-    search: flume::Sender<Vec<LibItem>>,
+    search: flume::Sender<(u64, Vec<LibItem>)>,
     lyrics: flume::Sender<(Vec<(u32, String)>, bool)>,
     detail: flume::Sender<(String, String, Vec<LibItem>)>,
     menu: flume::Sender<ActionMenu>,
     astatus: flume::Sender<String>,
     radio: flume::Sender<Result<Radio, String>>,
     libdone: flume::Sender<bool>,
+    local_scan: flume::Sender<myx::local::LocalIndex>,
+    spotify_conn: flume::Sender<Result<WebApi, String>>,
+    ev_spotify: flume::Sender<EngineEvent>,
+}
+
+pub(crate) fn spawn_local_scan(tx: flume::Sender<myx::local::LocalIndex>) {
+    tokio::task::spawn_blocking(move || {
+        let cfg = myx::config::get();
+        let idx = myx::local::scan_local_library(
+            cfg.local_dir_path().as_deref(),
+            cfg.local_playlists_dir_path().as_deref(),
+        );
+        let _ = tx.send(idx);
+    });
+}
+
+pub(crate) fn spawn_spotify_reconnect(
+    connector: engine::EngineConnector,
+    ev_tx: flume::Sender<EngineEvent>,
+    volume_pct: u8,
+    tx: flume::Sender<Result<WebApi, String>>,
+) {
+    tokio::spawn(async move {
+        let timeout = myx::config::get().connect_timeout();
+        let auth = tokio::task::spawn_blocking(move || -> Result<(librespot_core::authentication::Credentials, WebApi)> {
+            if engine::needs_authorization() {
+                anyhow::bail!("Spotify login required online once");
+            }
+            let creds = engine::credentials()?;
+            let webapi = WebApi::try_cached(timeout)?
+                .ok_or_else(|| anyhow::anyhow!("Spotify Web API not authorized yet"))?;
+            Ok((creds, webapi))
+        })
+        .await;
+
+        let (creds, webapi) = match auth {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(e)) => {
+                let _ = tx.send(Err(format!("{e:#}")));
+                return;
+            }
+            Err(e) => {
+                let _ = tx.send(Err(e.to_string()));
+                return;
+            }
+        };
+
+        match connector.connect(creds, ev_tx, volume_pct, timeout).await {
+            Ok(()) => {
+                let _ = tx.send(Ok(webapi));
+            }
+            Err(e) => {
+                let _ = tx.send(Err(format!("{e:#}")));
+            }
+        }
+    });
 }
 
 async fn run_ui(
     terminal: &mut Term,
     mut app: App,
+    ev_tx: flume::Sender<EngineEvent>,
     ev_rx: flume::Receiver<EngineEvent>,
+    local_ev_rx: flume::Receiver<EngineEvent>,
     mut signals: QuitSignals,
 ) -> Result<MxcHandle> {
     // Ends with the first frame on screen: the library fetch and media keys
@@ -554,13 +733,15 @@ async fn run_ui(
     let (meta_tx, meta_rx) = flume::unbounded::<TrackMeta>();
     let (lib_tx, lib_rx) = flume::unbounded::<(Section, Vec<LibItem>)>();
     let (queue_tx, queue_rx) = flume::unbounded::<Vec<(String, String)>>();
-    let (search_tx, search_rx) = flume::unbounded::<Vec<LibItem>>();
+    let (search_tx, search_rx) = flume::unbounded::<(u64, Vec<LibItem>)>();
     let (lyrics_tx, lyrics_rx) = flume::unbounded::<(Vec<(u32, String)>, bool)>();
     let (detail_tx, detail_rx) = flume::unbounded::<(String, String, Vec<LibItem>)>();
     let (menu_tx, menu_rx) = flume::unbounded::<ActionMenu>();
     let (astatus_tx, astatus_rx) = flume::unbounded::<String>();
     let (radio_tx, radio_rx) = flume::unbounded::<Result<Radio, String>>();
     let (libdone_tx, libdone_rx) = flume::unbounded::<bool>();
+    let (local_scan_tx, local_scan_rx) = flume::unbounded::<myx::local::LocalIndex>();
+    let (spotify_conn_tx, spotify_conn_rx) = flume::unbounded::<Result<WebApi, String>>();
     let (souvlaki_tx, souvlaki_rx) = flume::unbounded::<MediaControlEvent>();
     let chans = UiChannels {
         meta: meta_tx,
@@ -573,22 +754,32 @@ async fn run_ui(
         astatus: astatus_tx,
         radio: radio_tx,
         libdone: libdone_tx,
+        local_scan: local_scan_tx,
+        spotify_conn: spotify_conn_tx,
+        ev_spotify: ev_tx,
     };
-    spawn_library_fetch(
-        app.svc.webapi.clone(),
-        chans.lib.clone(),
-        chans.libdone.clone(),
-    );
+    if app.spotify_online {
+        spawn_library_fetch(
+            app.svc.webapi.clone(),
+            chans.lib.clone(),
+            chans.libdone.clone(),
+        );
+    }
 
     // Re-enrich the restored last-played track (cover / theme / lyrics).
     if let Some(uri) = app.session.restore_uri.take() {
-        if let Some(id) = track_id_from_uri(&uri) {
-            app.session.pending_meta = Some(format!("spotify:track:{id}"));
-            let webapi = app.svc.webapi.clone();
-            let tx = chans.meta.clone();
-            tokio::task::spawn_blocking(move || {
-                let _ = tx.send(fetch_track_meta(&webapi, &id));
-            });
+        if myx::local::is_local_uri(&uri) {
+            app.session.pending_meta = Some(uri.clone());
+            spawn_local_track_meta(uri, chans.meta.clone());
+        } else if app.spotify_online {
+            if let Some(id) = track_id_from_uri(&uri) {
+                app.session.pending_meta = Some(format!("spotify:track:{id}"));
+                let webapi = app.svc.webapi.clone();
+                let tx = chans.meta.clone();
+                tokio::task::spawn_blocking(move || {
+                    let _ = tx.send(fetch_track_meta(&webapi, &id));
+                });
+            }
         }
     }
 
@@ -644,7 +835,53 @@ async fn run_ui(
                 break;
             }
             _ = frame.tick() => {
-                app.playback.flush_seek(&app.svc.engine, Instant::now());
+                app.playback.flush_seek_backend(
+                    &app.svc.engine,
+                    &app.svc.local_player,
+                    app.backend,
+                    Instant::now(),
+                );
+                while let Ok(idx) = local_scan_rx.try_recv() {
+                    dirty = true;
+                    app.browse.local = idx;
+                    app.browse.library.apply_local(
+                        &app.browse.local,
+                        app.spotify_online,
+                        app.browse.sort,
+                    );
+                    if matches!(app.browse.section, Section::Local | Section::Playlists) {
+                        app.normalize_selection();
+                    }
+                    if !app.spotify_online && !app.spotify_connecting {
+                        app.status = "local library rescanned (offline)".to_string();
+                    }
+                }
+                while let Ok(conn_res) = spotify_conn_rx.try_recv() {
+                    dirty = true;
+                    app.spotify_connecting = false;
+                    match conn_res {
+                        Ok(webapi) => {
+                            if let Ok(mut w) = app.svc.webapi.lock() {
+                                w.replace(webapi);
+                            }
+                            app.spotify_online = true;
+                            app.svc.engine.set_equalizer(app.transport.equalizer);
+                            let _ = app.svc.engine.set_volume(vol_u16(app.transport.volume));
+                            let _ = app.svc.engine.set_repeat(app.active_repeat_mode());
+                            app.browse.library.rebuild_playlists(true);
+                            app.browse.library.reset_loading();
+                            app.status = "connected to Spotify — loading library…".to_string();
+                            spawn_library_fetch(
+                                app.svc.webapi.clone(),
+                                chans.lib.clone(),
+                                chans.libdone.clone(),
+                            );
+                        }
+                        Err(err) => {
+                            app.status = format!("offline ({err}) — local mode");
+                        }
+                    }
+                }
                 // Drain library updates deterministically before rendering. Keeping
                 // this solely as a select arm could starve under a hot player-event
                 // stream / 60fps visualizer — which looked like a frozen library.
@@ -688,10 +925,10 @@ async fn run_ui(
                     dirty = true;
                     match rad {
                         Ok(radio) if !radio.uris.is_empty() => {
+                            app.switch_to_spotify();
                             if let Err(e) = app.svc.engine.play_tracks(radio.uris, None, radio.start_position_ms, false) {
                                 app.status = format!("couldn't play radio: {e:#}");
                             }
-                            app.transport.playback_started = true;
                             app.status = "radio started".to_string();
                             // Grab the freshly-populated station queue shortly after.
                             let webapi = app.svc.webapi.clone();
@@ -812,7 +1049,13 @@ async fn run_ui(
                     // Refresh the live queue while playing so the snapshot stays
                     // current, then persist it (survives reboot).
                     if app.transport.playback_started {
-                        spawn_queue_fetch(app.svc.webapi.clone(), chans.queue.clone());
+                        match app.backend {
+                            BackendMode::Local => app.sync_local_queue(),
+                            BackendMode::Spotify if app.spotify_online => {
+                                spawn_queue_fetch(app.svc.webapi.clone(), chans.queue.clone());
+                            }
+                            BackendMode::Spotify => {}
+                        }
                     }
                     save_state(&app);
                 }
@@ -826,7 +1069,12 @@ async fn run_ui(
                 // playing so a dropped access point costs a gap, not the track.
                 if reconnected && std::mem::take(&mut app.transport.resume_after_reconnect) {
                     resume_source(&mut app, &chans.radio);
-                    app.transport.playback_started = true;
+                }
+                true
+            }
+            ev = local_ev_rx.recv_async() => {
+                if let Ok(ev) = ev {
+                    handle_local_event(&mut app, ev, &chans.meta);
                 }
                 true
             }
@@ -889,10 +1137,19 @@ async fn run_ui(
                 true
             }
             s = search_rx.recv_async() => {
-                if let Ok(results) = s {
+                if let Ok((seq, results)) = s {
+                    if seq != app.search.seq {
+                        continue;
+                    }
                     app.search.in_flight = false;
-                    app.search.search_results = results;
-                    app.browse.selected = app.first_selectable();
+                    let prev_uri = app.selected_item().map(|i| i.uri.clone());
+                    let mut merged = app.search.local_results.clone();
+                    merged.extend(results);
+                    app.search.search_results = merged;
+                    app.browse.selected = prev_uri
+                        .and_then(|u| app.search.search_results.iter().position(|i| i.uri == u))
+                        .filter(|&idx| app.selectable(idx))
+                        .unwrap_or_else(|| app.first_selectable());
                     app.status = if app.search.search_results.is_empty() {
                         "no results".to_string()
                     } else {
@@ -966,7 +1223,74 @@ fn resume_source(app: &mut App, radio_tx: &flume::Sender<Result<Radio, String>>)
         .unwrap_or(0);
 
     match app.transport.source.clone() {
+        PlaySource::LocalAll => {
+            let tracks = app.browse.local.all_tracks.clone();
+            app.play_local_tracks(
+                tracks,
+                track,
+                pos,
+                app.transport.shuffle,
+                PlaySource::LocalAll,
+                "Local".to_string(),
+            );
+        }
+        PlaySource::LocalFolder(uri) | PlaySource::LocalM3u(uri) => {
+            if let Some(tracks) = app
+                .browse
+                .local
+                .tracks_for_context(&uri)
+                .map(<[myx::local::LocalTrack]>::to_vec)
+            {
+                let name = if app.transport.source_name.is_empty() {
+                    "Local".to_string()
+                } else {
+                    app.transport.source_name.clone()
+                };
+                let src = if uri.starts_with(myx::local::LOCAL_M3U_PREFIX) {
+                    PlaySource::LocalM3u(uri)
+                } else {
+                    PlaySource::LocalFolder(uri)
+                };
+                app.play_local_tracks(tracks, track, pos, app.transport.shuffle, src, name);
+            }
+        }
+        PlaySource::LocalList { name, uris } => {
+            let tracks: Vec<myx::local::LocalTrack> = uris
+                .iter()
+                .filter_map(|u| app.browse.local.by_uri.get(u).cloned())
+                .collect();
+            app.play_local_tracks(
+                tracks,
+                track,
+                pos,
+                app.transport.shuffle,
+                PlaySource::LocalList { name: name.clone(), uris },
+                name,
+            );
+        }
+        _ if track.as_deref().is_some_and(myx::local::is_local_uri) => {
+            if let Some(uri) = track {
+                if let Some(t) = app.browse.local.by_uri.get(&uri).cloned() {
+                    let name = t.title.clone();
+                    app.play_local_tracks(
+                        vec![t],
+                        Some(uri.clone()),
+                        pos,
+                        app.transport.shuffle,
+                        PlaySource::LocalList {
+                            name: name.clone(),
+                            uris: vec![uri],
+                        },
+                        name,
+                    );
+                }
+            }
+        }
+        _ if !app.spotify_online => {
+            app.status = "offline — press r to connect to Spotify".to_string();
+        }
         PlaySource::Context(ctx) => {
+            app.switch_to_spotify();
             if let Err(e) = app
                 .svc
                 .engine
@@ -976,7 +1300,11 @@ fn resume_source(app: &mut App, radio_tx: &flume::Sender<Result<Radio, String>>)
             }
         }
         PlaySource::Radio(seed) => {
-            let session = app.svc.engine.session();
+            let Some(session) = app.svc.engine.try_session() else {
+                app.status = "offline — press r to connect to Spotify".to_string();
+                return;
+            };
+            app.switch_to_spotify();
             let tx = radio_tx.clone();
             app.status = "resuming radio…".to_string();
             tokio::spawn(async move {
@@ -997,6 +1325,7 @@ fn resume_source(app: &mut App, radio_tx: &flume::Sender<Result<Radio, String>>)
             });
         }
         PlaySource::Liked if !app.browse.library.liked.is_empty() => {
+            app.switch_to_spotify();
             let uris: Vec<String> = app
                 .browse
                 .library
@@ -1013,6 +1342,7 @@ fn resume_source(app: &mut App, radio_tx: &flume::Sender<Result<Radio, String>>)
             }
         }
         _ => {
+            app.switch_to_spotify();
             // No known context — resume the last track followed by the saved
             // queue so playback actually continues past the first song.
             if !app.transport.queue_uris.is_empty() {

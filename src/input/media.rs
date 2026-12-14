@@ -22,34 +22,70 @@ pub(crate) fn handle_media_control_event(
 ) {
     match ev {
         MediaControlEvent::Next => {
-            let _ = app.svc.engine.next();
+            match app.backend {
+                BackendMode::Spotify => {
+                    let _ = app.svc.engine.next();
+                }
+                BackendMode::Local => {
+                    let _ = app.svc.local_player.next();
+                }
+            }
         }
         MediaControlEvent::Previous => {
-            let _ = app.svc.engine.prev();
+            match app.backend {
+                BackendMode::Spotify => {
+                    let _ = app.svc.engine.prev();
+                }
+                BackendMode::Local => {
+                    let _ = app.svc.local_player.prev();
+                }
+            }
         }
         MediaControlEvent::Toggle => {
             if app.transport.playback_started {
-                let _ = app.svc.engine.toggle();
+                match app.backend {
+                    BackendMode::Spotify => {
+                        let _ = app.svc.engine.toggle();
+                    }
+                    BackendMode::Local => {
+                        let _ = app.svc.local_player.toggle();
+                    }
+                }
             } else {
-                // Resume the persisted source (context/radio/liked).
+                // Resume the persisted source (context/radio/liked/local).
                 resume_source(app, radio_tx);
-                app.transport.playback_started = true;
             }
         }
         MediaControlEvent::Play => {
             if app.transport.playback_started {
-                let _ = app.svc.engine.play();
+                match app.backend {
+                    BackendMode::Spotify => {
+                        let _ = app.svc.engine.play();
+                    }
+                    BackendMode::Local => {
+                        let _ = app.svc.local_player.play();
+                    }
+                }
             } else {
-                // Resume the persisted source (context/radio/liked).
+                // Resume the persisted source (context/radio/liked/local).
                 resume_source(app, radio_tx);
-                app.transport.playback_started = true;
             }
         }
         MediaControlEvent::Pause => {
-            let _ = app.svc.engine.pause();
+            match app.backend {
+                BackendMode::Spotify => {
+                    let _ = app.svc.engine.pause();
+                }
+                BackendMode::Local => {
+                    let _ = app.svc.local_player.pause();
+                }
+            }
         }
         MediaControlEvent::Stop => {
-            app.svc.engine.stop();
+            match app.backend {
+                BackendMode::Spotify => app.svc.engine.stop(),
+                BackendMode::Local => app.svc.local_player.stop(),
+            }
         }
         MediaControlEvent::Seek(direction) => match direction {
             SeekDirection::Backward => app.playback.seek_step(-5_000),
@@ -60,8 +96,12 @@ pub(crate) fn handle_media_control_event(
             SeekDirection::Forward => app.playback.seek_step(duration.as_millis() as i64),
         },
         MediaControlEvent::SetPosition(MediaPosition(duration)) => {
-            app.playback
-                .seek_to(&app.svc.engine, duration.as_millis() as u32);
+            app.playback.seek_to_backend(
+                &app.svc.engine,
+                &app.svc.local_player,
+                app.backend,
+                duration.as_millis() as u32,
+            );
         }
         _ => {}
     }

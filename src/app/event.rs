@@ -13,6 +13,10 @@ pub(crate) fn handle_engine_event(
     }
     match ev {
         EngineEvent::TrackChanged { uri } => {
+            if app.backend == BackendMode::Local {
+                app.svc.local_player.stop();
+                app.backend = BackendMode::Spotify;
+            }
             app.status = "loading track…".to_string();
             if let Some(track_id) = track_id_from_uri(&uri) {
                 // Record what we're waiting for so an earlier track's reply,
@@ -26,6 +30,10 @@ pub(crate) fn handle_engine_event(
             }
         }
         EngineEvent::Playing { position_ms, .. } => {
+            if app.backend == BackendMode::Local {
+                app.svc.local_player.stop();
+                app.backend = BackendMode::Spotify;
+            }
             if !app.transport.playback_started {
                 app.transport.playback_started = true;
                 // Reapply persisted modes + volume to the freshly-started playback.
@@ -47,6 +55,9 @@ pub(crate) fn handle_engine_event(
             }
         }
         EngineEvent::Paused { position_ms, .. } => {
+            if app.backend != BackendMode::Spotify {
+                return;
+            }
             if let Some(n) = app.playback.now.as_mut() {
                 n.is_playing = false;
             }
@@ -58,6 +69,9 @@ pub(crate) fn handle_engine_event(
             }
         }
         EngineEvent::Stopped => {
+            if app.backend != BackendMode::Spotify {
+                return;
+            }
             app.playback.now = None;
             app.transport.playback_started = false;
             // librespot cleared its context too, so only a fresh load can
@@ -68,6 +82,9 @@ pub(crate) fn handle_engine_event(
             }
         }
         EngineEvent::PositionCorrection { position_ms, .. } => {
+            if app.backend != BackendMode::Spotify {
+                return;
+            }
             app.playback.set_local_position(position_ms, true);
             if let (Some(n), Some(controls)) =
                 (app.playback.now.as_ref(), app.media_controls.as_mut())
@@ -90,6 +107,9 @@ pub(crate) fn handle_engine_event(
                     .to_string();
         }
         EngineEvent::Reconnecting => {
+            if app.backend != BackendMode::Spotify {
+                return;
+            }
             // The old player is gone with the old connection, so the audio has
             // already stopped. Stop the progress bar with it instead of letting
             // it run on to the end of a track nobody is hearing.
@@ -99,6 +119,10 @@ pub(crate) fn handle_engine_event(
             app.status = "connection dropped — reconnecting…".to_string();
         }
         EngineEvent::Reconnected => {
+            if app.backend != BackendMode::Spotify {
+                app.transport.resume_after_reconnect = false;
+                return;
+            }
             // The replacement device has nothing loaded: `toggle`/`next` on it
             // are no-ops, so play must go back through the resume path. When
             // audio was playing, the main loop resumes it right away.
@@ -119,6 +143,116 @@ pub(crate) fn handle_engine_event(
             };
         }
         EngineEvent::EndOfTrack { .. } => {}
+    }
+}
+
+pub(crate) fn spawn_local_track_meta(uri: String, meta_tx: flume::Sender<TrackMeta>) {
+    tokio::task::spawn_blocking(move || {
+        let Some(path) = myx::local::local_track_path(&uri) else {
+            return;
+        };
+        let meta = myx::local::read_local_track_meta(path);
+        let _ = meta_tx.send(TrackMeta {
+            uri: meta.uri,
+            title: meta.title,
+            artist: meta.artist,
+            album: meta.album,
+            duration_ms: meta.duration_ms,
+            image: TrackImage {
+                url: None,
+                image: meta.image,
+            },
+            theme: meta.theme,
+        });
+    });
+}
+
+pub(crate) fn handle_local_event(
+    app: &mut App,
+    ev: EngineEvent,
+    meta_tx: &flume::Sender<TrackMeta>,
+) {
+    if !matches!(ev, EngineEvent::PositionCorrection { .. }) {
+        liblog(format!("local: {ev:?}"));
+    }
+    match ev {
+        EngineEvent::TrackChanged { uri } => {
+            if app.backend != BackendMode::Local {
+                return;
+            }
+            app.status = "loading local track…".to_string();
+            app.session.pending_meta = Some(uri.clone());
+            app.sync_local_queue();
+            spawn_local_track_meta(uri, meta_tx.clone());
+        }
+        EngineEvent::Playing { position_ms, .. } => {
+            if app.backend != BackendMode::Local {
+                return;
+            }
+            app.transport.playback_started = true;
+            if let Some(n) = app.playback.now.as_mut() {
+                n.is_playing = true;
+            }
+            app.playback.set_local_position(position_ms, true);
+            if let Some(controls) = app.media_controls.as_mut() {
+                let _ = controls.set_playback(MediaPlayback::Playing {
+                    progress: Some(MediaPosition(Duration::from_millis(position_ms as u64))),
+                });
+            }
+        }
+        EngineEvent::Paused { position_ms, .. } => {
+            if app.backend != BackendMode::Local {
+                return;
+            }
+            if let Some(n) = app.playback.now.as_mut() {
+                n.is_playing = false;
+            }
+            app.playback.set_local_position(position_ms, true);
+            if let Some(controls) = app.media_controls.as_mut() {
+                let _ = controls.set_playback(MediaPlayback::Paused {
+                    progress: Some(MediaPosition(Duration::from_millis(position_ms as u64))),
+                });
+            }
+        }
+        EngineEvent::Stopped => {
+            if app.backend != BackendMode::Local {
+                return;
+            }
+            app.playback.now = None;
+            app.transport.playback_started = false;
+            app.sync_local_queue();
+            if let Some(controls) = app.media_controls.as_mut() {
+                let _ = controls.set_playback(MediaPlayback::Stopped);
+            }
+        }
+        EngineEvent::PositionCorrection { position_ms, .. } => {
+            if app.backend != BackendMode::Local {
+                return;
+            }
+            app.playback.set_local_position(position_ms, true);
+            if let (Some(n), Some(controls)) =
+                (app.playback.now.as_ref(), app.media_controls.as_mut())
+            {
+                let playback = if n.is_playing {
+                    MediaPlayback::Playing {
+                        progress: Some(MediaPosition(Duration::from_millis(position_ms as u64))),
+                    }
+                } else {
+                    MediaPlayback::Paused {
+                        progress: Some(MediaPosition(Duration::from_millis(position_ms as u64))),
+                    }
+                };
+                let _ = controls.set_playback(playback);
+            }
+        }
+        EngineEvent::NoAudioOutput => {
+            app.status =
+                "no audio output device: playing silently (see the README's Audio section)"
+                    .to_string();
+        }
+        EngineEvent::EndOfTrack { .. }
+        | EngineEvent::Reconnecting
+        | EngineEvent::Reconnected => {}
     }
 }
 
@@ -156,8 +290,11 @@ pub(crate) fn apply_meta(
     app.view.lyrics.clear();
     app.view.lyrics_synced = false;
 
-    // Fetch synced lyrics from lrclib for the new track.
-    if !meta.title.is_empty() {
+    // Load local .lrc / embedded lyrics first, or fetch synced lyrics from lrclib when online.
+    let is_local = myx::local::is_local_uri(&meta.uri);
+    let uri_for_lyrics = meta.uri.clone();
+    let online = app.spotify_online;
+    if is_local || !meta.title.is_empty() {
         let (artist, title, album, dur) = (
             meta.artist.clone(),
             meta.title.clone(),
@@ -166,7 +303,17 @@ pub(crate) fn apply_meta(
         );
         let tx = lyrics_tx.clone();
         tokio::task::spawn_blocking(move || {
-            let _ = tx.send(fetch_lyrics_blocking(&artist, &title, &album, dur));
+            if is_local {
+                if let Some(path) = myx::local::local_track_path(&uri_for_lyrics) {
+                    if let Some(local_lyrics) = myx::local::read_local_lyrics(path) {
+                        let _ = tx.send(local_lyrics);
+                        return;
+                    }
+                }
+            }
+            if online && !title.is_empty() {
+                let _ = tx.send(fetch_lyrics_blocking(&artist, &title, &album, dur));
+            }
         });
     }
 

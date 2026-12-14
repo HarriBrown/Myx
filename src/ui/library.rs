@@ -73,6 +73,7 @@ pub(crate) fn render_library(
             Span::styled("  (Esc)", theme.muted()),
         ])
     } else {
+        let sections = app.visible_sections();
         let mut spans = vec![
             Span::styled("‹ ", theme.muted()),
             Span::styled(app.browse.section.label(), theme.heading()),
@@ -80,8 +81,8 @@ pub(crate) fn render_library(
             Span::styled(
                 format!(
                     "  {}/{} · {}",
-                    app.browse.section.index() + 1,
-                    Section::ALL.len(),
+                    app.browse.section.index_in(sections) + 1,
+                    sections.len(),
                     app.cur_items().len()
                 ),
                 theme.muted(),

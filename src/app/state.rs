@@ -7,12 +7,20 @@ use crate::*;
 /// borrow flexibility.
 pub(crate) struct Services {
     pub(crate) engine: Engine,
+    pub(crate) local_player: myx::local::LocalPlayer,
     pub(crate) picker: Picker,
     pub(crate) webapi: Arc<Mutex<WebApi>>,
     /// The terminal's cell size in pixels *now*. Starts as the picker's
     /// startup measurement and is measured again after resizes, because a
     /// font change mid-session changes it and the picker's copy can't be.
     pub(crate) cell: ratatui_image::FontSize,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum BackendMode {
+    #[default]
+    Spotify,
+    Local,
 }
 
 pub(crate) const FADE_MS: u64 = 1500;
@@ -149,6 +157,7 @@ pub(crate) struct Transport {
 /// renderer owns it across frames.
 pub(crate) struct BrowseState {
     pub(crate) library: Library,
+    pub(crate) local: myx::local::LocalIndex,
     pub(crate) section: Section,
     pub(crate) selected: usize,
     pub(crate) sort: SortMode,
@@ -225,6 +234,8 @@ pub(crate) struct SearchState {
     // "the search view is active"; this means "the wire is hot" — the empty
     // list renders "searching…" instead of "(empty)" while it's set.
     pub(crate) in_flight: bool,
+    pub(crate) seq: u64,
+    pub(crate) local_results: Vec<LibItem>,
     pub(crate) search_results: Vec<LibItem>,
 }
 

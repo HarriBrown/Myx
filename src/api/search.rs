@@ -6,14 +6,15 @@ use crate::*;
 pub(crate) fn spawn_search(
     webapi: Arc<Mutex<WebApi>>,
     query: String,
-    tx: flume::Sender<Vec<LibItem>>,
+    seq: u64,
+    tx: flume::Sender<(u64, Vec<LibItem>)>,
 ) {
     tokio::task::spawn_blocking(move || {
         let results = match token_of(&webapi) {
             Some(token) => search_blocking(&token, &query),
             None => Vec::new(),
         };
-        let _ = tx.send(results);
+        let _ = tx.send((seq, results));
     });
 }
 

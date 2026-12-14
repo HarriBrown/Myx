@@ -5,7 +5,7 @@ use crate::*;
 
 pub(crate) fn spawn_detail_fetch(
     webapi: Arc<Mutex<WebApi>>,
-    session: librespot_core::Session,
+    session: Option<librespot_core::Session>,
     uri: String,
     name: String,
     tx: flume::Sender<(String, String, Vec<LibItem>)>,
@@ -30,22 +30,24 @@ pub(crate) fn spawn_detail_fetch(
         // The Web API no longer returns items for public foreign playlists.
         // Playback still resolves those contexts, so reuse that path here.
         if uri.starts_with("spotify:playlist:") && !items.iter().any(|item| item.is_track()) {
-            match tokio::time::timeout(
-                Duration::from_secs(30),
-                engine::playlist_tracks(&session, &uri),
-            )
-            .await
-            {
-                Ok(Ok(tracks)) => {
-                    items.retain(|item| !item.is_header());
-                    for (order, track) in tracks.into_iter().enumerate() {
-                        let mut item = LibItem::track(track.name, track.artist, track.uri);
-                        item.order = order as u32;
-                        items.push(item);
+            if let Some(session) = session {
+                match tokio::time::timeout(
+                    Duration::from_secs(30),
+                    engine::playlist_tracks(&session, &uri),
+                )
+                .await
+                {
+                    Ok(Ok(tracks)) => {
+                        items.retain(|item| !item.is_header());
+                        for (order, track) in tracks.into_iter().enumerate() {
+                            let mut item = LibItem::track(track.name, track.artist, track.uri);
+                            item.order = order as u32;
+                            items.push(item);
+                        }
                     }
+                    Ok(Err(error)) => liblog(format!("detail: playlist fallback failed: {error:#}")),
+                    Err(_) => liblog("detail: playlist fallback timed out"),
                 }
-                Ok(Err(error)) => liblog(format!("detail: playlist fallback failed: {error:#}")),
-                Err(_) => liblog("detail: playlist fallback timed out"),
             }
         }
         let _ = tx.send((uri, title, items));

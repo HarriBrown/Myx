@@ -41,6 +41,13 @@ pub struct Config {
     /// "auto" fits the screen; "full" or "focus" keeps one arrangement
     /// whatever the size. A string for the same reason as `theme`.
     pub layout: String,
+    /// Directory containing local audio files (subfolders act as categories).
+    pub local_dir: String,
+    /// Directory containing local `.m3u` / `.m3u8` playlist files.
+    pub local_playlists_dir: String,
+    /// Seconds to wait for Spotify to connect at startup before falling back
+    /// to offline local-only mode.
+    pub connect_timeout_secs: u64,
 }
 
 impl Default for Config {
@@ -55,6 +62,9 @@ impl Default for Config {
             transparent: false,
             theme: "album".to_string(),
             layout: "auto".to_string(),
+            local_dir: "~/Music".to_string(),
+            local_playlists_dir: "~/.config/myx/playlists".to_string(),
+            connect_timeout_secs: 6,
         }
     }
 }
@@ -109,6 +119,15 @@ transparent = true
 # room, one pane at a time (the library is one of the ←/→ views) when there
 # isn't. \"full\" or \"focus\" keeps one of them whatever the size.
 #layout = \"auto\"
+
+# Directory of local audio files (subfolders act as category folders).
+#local_dir = \"~/Music\"
+
+# Directory of local .m3u / .m3u8 playlists.
+#local_playlists_dir = \"~/.config/myx/playlists\"
+
+# Seconds to wait for Spotify at startup before falling back to local-only mode.
+#connect_timeout_secs = 6
 ";
 
 impl Config {
@@ -152,6 +171,18 @@ impl Config {
         }
     }
 
+    pub fn local_dir_path(&self) -> Option<PathBuf> {
+        expand_tilde(&self.local_dir)
+    }
+
+    pub fn local_playlists_dir_path(&self) -> Option<PathBuf> {
+        expand_tilde(&self.local_playlists_dir)
+    }
+
+    pub fn connect_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.connect_timeout_secs.clamp(1, 60))
+    }
+
     /// Persist a flip of `transparent` by rewriting its one line, so the rest
     /// of a hand-edited file — comments and all — survives.
     pub fn save_transparent(on: bool) -> std::io::Result<()> {
@@ -182,6 +213,21 @@ impl Config {
         }
         std::fs::write(&path, set_key(&text, key, value))
     }
+}
+
+/// Expand a leading `~` or `~/...` against `home_dir()`. Empty strings return `None`.
+pub fn expand_tilde(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed == "~" {
+        return crate::home_dir();
+    }
+    if let Some(rest) = trimmed.strip_prefix("~/") {
+        return crate::home_dir().map(|h| h.join(rest));
+    }
+    Some(PathBuf::from(trimmed))
 }
 
 /// Best effort: a read-only home just means no file, never a failed start.
@@ -401,5 +447,20 @@ mod tests {
                 .scrolloff,
             9
         );
+    }
+
+    #[test]
+    fn local_dirs_default_and_expand_tilde() {
+        let d = Config::default();
+        assert_eq!(d.local_dir, "~/Music");
+        assert_eq!(d.local_playlists_dir, "~/.config/myx/playlists");
+        assert_eq!(d.connect_timeout_secs, 6);
+        assert!(expand_tilde("").is_none());
+        assert!(expand_tilde("   ").is_none());
+        assert_eq!(expand_tilde("/tmp/music"), Some(PathBuf::from("/tmp/music")));
+        if let Some(home) = crate::home_dir() {
+            assert_eq!(expand_tilde("~"), Some(home.clone()));
+            assert_eq!(expand_tilde("~/Music"), Some(home.join("Music")));
+        }
     }
 }

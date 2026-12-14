@@ -29,6 +29,8 @@ pub mod config;
 #[cfg(feature = "streaming")]
 pub mod engine;
 #[cfg(feature = "streaming")]
+pub mod local;
+#[cfg(feature = "streaming")]
 pub mod term;
 #[cfg(feature = "streaming")]
 pub mod user_theme;

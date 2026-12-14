@@ -8,4 +8,5 @@ pub use equalizer::{
     EqualizerPreset, EqualizerSettings, EQ_FREQUENCIES_HZ, MAX_EQ_GAIN_DB, MIN_EQ_GAIN_DB,
     NUM_EQ_BANDS,
 };
+pub(crate) use equalizer::{EqualizerControl, EqualizerSink};
 pub use visualizer::{VisBands, VisualizationSink, NUM_BANDS};

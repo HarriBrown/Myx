@@ -142,12 +142,54 @@ struct Link {
 /// and read `bands` for the live visualizer.
 pub struct Engine {
     pub bands: Arc<Mutex<VisBands>>,
-    /// `None` only for [`Engine::detached`]: no connection, every command a no-op.
-    inner: Option<Arc<Inner>>,
+    equalizer: EqualizerControl,
+    /// `None` when [`Engine::detached`] / offline; populated when Spotify connects.
+    inner: Arc<Mutex<Option<Arc<Inner>>>>,
     /// The repeat mode, which every load carries. librespot clears repeat on
     /// each load (`handle_load` calls `reset_options`), so setting it once
     /// lasts only until the next playlist, album or track is started.
     repeat: Mutex<Repeat>,
+}
+
+/// Handle cloned off an offline [`Engine`] to bring up Spotify in the background.
+#[derive(Clone)]
+pub struct EngineConnector {
+    bands: Arc<Mutex<VisBands>>,
+    equalizer: EqualizerControl,
+    inner: Arc<Mutex<Option<Arc<Inner>>>>,
+}
+
+impl EngineConnector {
+    pub async fn connect(
+        &self,
+        creds: Credentials,
+        tx: flume::Sender<EngineEvent>,
+        initial_volume_pct: u8,
+        timeout: Duration,
+    ) -> Result<()> {
+        let volume: u16 = (u32::from(initial_volume_pct.clamp(0, 100)) * 65535 / 100) as u16;
+        let mixer = Arc::new(SoftMixer::open(MixerConfig::default()).context("open softmixer")?);
+        mixer.set_volume(volume);
+
+        let link = tokio::time::timeout(
+            timeout,
+            connect_via(None, &creds, &mixer, &self.bands, &self.equalizer, &tx),
+        )
+        .await
+        .map_err(|_| anyhow!("timed out connecting to Spotify"))??;
+
+        let inner = Arc::new(Inner {
+            link: Mutex::new(Arc::new(link)),
+            mixer,
+            bands: Arc::clone(&self.bands),
+            equalizer: Arc::clone(&self.equalizer),
+            events: tx,
+            creds,
+        });
+        spawn_watchdog(&inner);
+        *self.inner.lock().unwrap_or_else(PoisonError::into_inner) = Some(inner);
+        Ok(())
+    }
 }
 
 /// The half of the engine the reconnect watchdog needs to hold, so it can swap
@@ -198,21 +240,54 @@ impl Inner {
 }
 
 impl Engine {
+    /// An engine with no Spotify connection: commands fail softly, local playback
+    /// still shares `bands` and `equalizer`.
+    pub fn offline(initial_repeat: Repeat) -> Self {
+        Self {
+            bands: VisBands::shared(),
+            equalizer: shared_equalizer(),
+            inner: Arc::new(Mutex::new(None)),
+            repeat: Mutex::new(initial_repeat),
+        }
+    }
+
     /// An engine with no connection: commands fail softly, nothing plays. For
     /// tests that need a whole `App` (drawing every screen at every size)
     /// without logging in to Spotify.
     #[cfg(feature = "test-support")]
     pub fn detached() -> Self {
-        Self {
-            bands: Arc::new(Mutex::new(VisBands::new())),
-            inner: None,
-            repeat: Mutex::new(Repeat::Off),
+        Self::offline(Repeat::Off)
+    }
+
+    pub fn is_connected(&self) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
+    }
+
+    pub fn equalizer_control(&self) -> EqualizerControl {
+        Arc::clone(&self.equalizer)
+    }
+
+    pub fn connector(&self) -> EngineConnector {
+        EngineConnector {
+            bands: Arc::clone(&self.bands),
+            equalizer: Arc::clone(&self.equalizer),
+            inner: Arc::clone(&self.inner),
         }
     }
 
-    fn link(&self) -> Result<Arc<Link>> {
+    fn inner(&self) -> Option<Arc<Inner>> {
         self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
             .as_ref()
+            .map(Arc::clone)
+    }
+
+    fn link(&self) -> Result<Arc<Link>> {
+        self.inner()
             .map(|inner| inner.link())
             .ok_or_else(|| anyhow!("not connected"))
     }
@@ -374,7 +449,7 @@ impl Engine {
     /// Set volume in librespot's 0..=65535 range.
     pub fn set_volume(&self, vol: u16) -> Result<()> {
         // Apply to the local software mixer immediately (no network round-trip).
-        if let Some(inner) = &self.inner {
+        if let Some(inner) = self.inner() {
             inner.mixer.set_volume(vol);
         }
         // Sync the volume to Spotify Connect in the background.
@@ -383,12 +458,7 @@ impl Engine {
     /// Replace the complete local equalizer curve. The audio sink observes the
     /// snapshot between packets, so this never waits on or interrupts playback.
     pub fn set_equalizer(&self, settings: EqualizerSettings) {
-        if let Some(inner) = &self.inner {
-            *inner
-                .equalizer
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner) = settings.normalized();
-        }
+        *self.equalizer.lock().unwrap_or_else(PoisonError::into_inner) = settings.normalized();
     }
     /// Seek to an absolute position in the current track.
     pub fn seek(&self, position_ms: u32) -> Result<()> {
@@ -400,15 +470,10 @@ impl Engine {
             .map(|link| link.session.device_id().to_string())
             .unwrap_or_default()
     }
-    /// A cheap clone of the session (for off-thread mercury calls like radio).
-    ///
-    /// # Panics
-    /// On a [`Engine::detached`] one, which only tests can make.
-    pub fn session(&self) -> Session {
-        self.link()
-            .expect("a detached engine has no session")
-            .session
-            .clone()
+    /// A cheap clone of the session (for off-thread mercury calls like radio),
+    /// or `None` when disconnected.
+    pub fn try_session(&self) -> Option<Session> {
+        self.link().ok().map(|l| l.session.clone())
     }
 }
 
@@ -540,30 +605,41 @@ pub async fn run(
     initial_volume_pct: u8,
     initial_repeat: Repeat,
 ) -> Result<Engine> {
-    let bands = VisBands::shared();
-    let equalizer = shared_equalizer();
-
-    // 50% volume in librespot's 0..=65535 range.
+    let engine = Engine::offline(initial_repeat);
     let volume: u16 = (u32::from(initial_volume_pct.clamp(0, 100)) * 65535 / 100) as u16;
     let mixer = Arc::new(SoftMixer::open(MixerConfig::default()).context("open softmixer")?);
     mixer.set_volume(volume);
 
-    let link = connect(&creds, &mixer, &bands, &equalizer, &tx).await?;
+    let link = connect(&creds, &mixer, &engine.bands, &engine.equalizer, &tx).await?;
     let inner = Arc::new(Inner {
         link: Mutex::new(Arc::new(link)),
         mixer,
-        bands: Arc::clone(&bands),
-        equalizer,
+        bands: Arc::clone(&engine.bands),
+        equalizer: Arc::clone(&engine.equalizer),
         events: tx,
         creds,
     });
     spawn_watchdog(&inner);
+    *engine.inner.lock().unwrap_or_else(PoisonError::into_inner) = Some(inner);
 
-    Ok(Engine {
-        bands,
-        inner: Some(inner),
-        repeat: Mutex::new(initial_repeat),
-    })
+    Ok(engine)
+}
+
+/// Like [`run`], but fails promptly after `timeout` instead of hanging when
+/// offline, so startup can fall back cleanly to local-only playback.
+pub async fn run_with_timeout(
+    creds: Credentials,
+    tx: flume::Sender<EngineEvent>,
+    initial_volume_pct: u8,
+    initial_repeat: Repeat,
+    timeout: Duration,
+) -> Result<Engine> {
+    let engine = Engine::offline(initial_repeat);
+    engine
+        .connector()
+        .connect(creds, tx, initial_volume_pct, timeout)
+        .await?;
+    Ok(engine)
 }
 
 /// How long the first login may take before myx stops waiting on the access

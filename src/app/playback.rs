@@ -38,6 +38,13 @@ pub(crate) enum PlaySource {
     Context(String), // playlist / album / artist URI
     Radio(String),   // seed track URI
     Liked,
+    LocalAll,
+    LocalFolder(String),
+    LocalM3u(String),
+    LocalList {
+        name: String,
+        uris: Vec<String>,
+    },
 }
 
 /// The playhead: what's playing plus the coalesced Shift+arrow scrub state.
@@ -114,6 +121,28 @@ impl PlaybackState {
         let _ = engine.seek(new);
         self.set_local_position(new, false);
     }
+    /// Seek whichever backend is active to an absolute position.
+    pub(crate) fn seek_to_backend(
+        &mut self,
+        engine: &Engine,
+        local_player: &myx::local::LocalPlayer,
+        backend: BackendMode,
+        position_ms: u32,
+    ) {
+        let Some(dur) = self.now.as_ref().map(|n| n.duration_ms) else {
+            return;
+        };
+        let new = position_ms.min(dur);
+        match backend {
+            BackendMode::Spotify => {
+                let _ = engine.seek(new);
+            }
+            BackendMode::Local => {
+                let _ = local_player.seek(new);
+            }
+        }
+        self.set_local_position(new, false);
+    }
     /// One Shift+arrow press, moving the playhead by `delta_ms`.
     ///
     /// A seek per key repeat overshot the track and made librespot flush and
@@ -136,7 +165,22 @@ impl PlaybackState {
         self.seek_last_input = now;
         self.set_local_position(target, false);
     }
-    /// Commit a finished scrub as a single engine seek, once the keys stop.
+    /// Commit a finished scrub as a single seek on the active backend, once the keys stop.
+    pub(crate) fn flush_seek_backend(
+        &mut self,
+        engine: &Engine,
+        local_player: &myx::local::LocalPlayer,
+        backend: BackendMode,
+        now: Instant,
+    ) {
+        if now.duration_since(self.seek_last_input) < SEEK_SETTLE {
+            return;
+        }
+        if let Some(target) = self.seek_target.take() {
+            self.seek_to_backend(engine, local_player, backend, target);
+        }
+    }
+    #[allow(dead_code)]
     pub(crate) fn flush_seek(&mut self, engine: &Engine, now: Instant) {
         if now.duration_since(self.seek_last_input) < SEEK_SETTLE {
             return;

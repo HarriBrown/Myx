@@ -23,6 +23,51 @@ pub(crate) fn spawn_action_menu(
 /// Build the context menu for `item`, checking saved/following state and
 /// resolving related artist/album links up front.
 pub(crate) fn build_action_menu(token: Option<&str>, item: &LibItem) -> ActionMenu {
+    if myx::local::is_local_uri(&item.uri) {
+        let mut items = Vec::new();
+        if item.is_track() {
+            items.push(ActionItem {
+                label: "＋  Add to Queue".into(),
+                kind: ActionKind::LocalQueue {
+                    uri: item.uri.clone(),
+                },
+            });
+            items.push(ActionItem {
+                label: "≡  Add to Local Playlist…".into(),
+                kind: ActionKind::AddToLocalPlaylistMenu {
+                    track_uri: item.uri.clone(),
+                },
+            });
+            items.push(ActionItem {
+                label: "＋  New Local Playlist (from Track)".into(),
+                kind: ActionKind::CreateLocalPlaylist {
+                    name: item.name.clone(),
+                    track_uri: item.uri.clone(),
+                },
+            });
+        } else {
+            items.push(ActionItem {
+                label: "▶︎  Play".into(),
+                kind: ActionKind::Play {
+                    uri: item.uri.clone(),
+                    name: item.name.clone(),
+                },
+            });
+            items.push(ActionItem {
+                label: "→  Open".into(),
+                kind: ActionKind::Open {
+                    uri: item.uri.clone(),
+                    name: item.name.clone(),
+                },
+            });
+        }
+        return ActionMenu {
+            title: item.name.clone(),
+            items,
+            selected: 0,
+        };
+    }
+
     let mut parts = item.uri.split(':');
     parts.next();
     let kind = parts.next().unwrap_or("");
